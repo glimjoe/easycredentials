@@ -19,6 +19,7 @@
 #define KEEPASSXC_REMOTEHANDLER_H
 
 #include <QObject>
+#include <QFuture>
 #include <QScopedPointer>
 #include <QSharedPointer>
 #include <QTemporaryDir>
@@ -39,6 +40,8 @@ public:
     struct RemoteResult
     {
         bool success = false;
+        bool unchanged = false;
+        QByteArray sha256;
         QString errorMessage;
         QString filePath;
         QSharedPointer<QTemporaryDir> temporaryDir;
@@ -47,12 +50,15 @@ public:
     };
 
     RemoteResult download(const RemoteParams* params);
+    static QFuture<RemoteResult> checkForChanges(const RemoteParams& params, const QByteArray& previous);
+    static QByteArray fileDigest(const QString& path);
     RemoteResult upload(const QString& filePath, const RemoteParams* params);
 
     // Used for testing only
     static void setRemoteProcessFunc(std::function<QScopedPointer<RemoteProcess>(QObject*)> func);
 
 private:
+    static RemoteResult downloadFile(const RemoteParams* params, bool check);
     static std::function<QScopedPointer<RemoteProcess>(QObject*)> m_createRemoteProcess;
 
     Q_DISABLE_COPY(RemoteHandler)

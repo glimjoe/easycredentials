@@ -35,6 +35,7 @@
 #include <QTextEdit>
 
 #include "autotype/AutoType.h"
+#include "core/AsyncTask.h"
 #include "core/CredentialTemplate.h"
 #include "core/EntrySearcher.h"
 #include "core/Merger.h"
@@ -515,6 +516,7 @@ void DatabaseWidget::createEntry(CredentialTemplate::Type type)
 
 void DatabaseWidget::replaceDatabase(QSharedPointer<Database> db)
 {
+    invalidateRemoteCheck();
     Q_ASSERT(!isEntryEditActive() && !isGroupEditActive());
 
     // Save off new parent UUID which will be valid when creating a new entry
@@ -1232,6 +1234,7 @@ void DatabaseWidget::switchToMainView(bool previousDialogAccepted)
         m_entryView->setFocus();
     }
     if (wasSettings) {
+        invalidateRemoteCheck();
         configureAutomaticSync();
         QTimer::singleShot(0, this, &DatabaseWidget::onRemoteSyncTimeout);
     }
@@ -1545,16 +1548,42 @@ void DatabaseWidget::switchToRemoteSettings()
 
 bool DatabaseWidget::syncWithRemote(const RemoteParams& params)
 {
+    return syncRemote(params, false);
+}
+
+void DatabaseWidget::invalidateRemoteCheck()
+{
+    m_lastRemoteCheck.invalidate();
+    if (m_remoteCheck) {
+        m_remoteCheck->deleteLater();
+        m_remoteCheck = nullptr;
+    }
+}
+
+bool DatabaseWidget::syncRemote(const RemoteParams& params, bool refreshOnly)
+{
     if (isLocked() || currentMode() != Mode::ViewMode || m_remoteSyncInProgress || m_reloading || m_db->isSaving()) {
         return false;
     }
     if (m_db->filePath().isEmpty() || !QFileInfo(m_db->filePath()).isWritable()) {
+        invalidateRemoteCheck();
         showErrorMessage(tr("Save a writable local database before starting remote sync."));
         return false;
     }
     if (params.downloadCommand.isEmpty()) {
         showErrorMessage(tr("Remote sync requires a download command to merge remote changes safely."));
         return false;
+    }
+
+    QFuture<RemoteHandler::RemoteResult> check;
+    if (refreshOnly) {
+        check = m_remoteCheck ? m_remoteCheck->future()
+                              : RemoteHandler::checkForChanges(params, RemoteSettings(m_db).lastRemoteDigest());
+    }
+    invalidateRemoteCheck();
+    if (refreshOnly && check.isFinished() && check.result().unchanged) {
+        m_lastRemoteCheck.start();
+        return true;
     }
 
     QScopedValueRollback<bool> syncing(m_remoteSyncInProgress, true);
@@ -1572,7 +1601,12 @@ bool DatabaseWidget::syncWithRemote(const RemoteParams& params)
     progress.setValue(0);
 
     RemoteHandler handler(this);
-    auto result = handler.download(&params);
+    auto result = !refreshOnly ? handler.download(&params)
+                               : (check.isFinished() ? check.result() : AsyncTask::waitForFuture(check));
+    if (result.unchanged) {
+        m_lastRemoteCheck.start();
+        return true;
+    }
     auto fail = [this, &progress, &params](const QString& error) {
         progress.close();
         RemoteSettings settings(m_db);
@@ -1623,10 +1657,11 @@ bool DatabaseWidget::syncWithRemote(const RemoteParams& params)
     if ((localChanged || m_db->isModified()) && !save()) {
         return fail(tr("Could not save the merged local database. The remote database was not overwritten."));
     }
-    if (!remoteDb->save(Database::Atomic, {}, &error)) {
-        return fail(tr("Could not save the merged transfer file: %1").arg(error));
-    }
-    if (!params.uploadCommand.isEmpty()) {
+    if (!refreshOnly && !params.uploadCommand.isEmpty()) {
+        if (!remoteDb->save(Database::Atomic, {}, &error)) {
+            return fail(tr("Could not save the merged transfer file: %1").arg(error));
+        }
+        result.sha256 = RemoteHandler::fileDigest(result.filePath);
         progress.setLabelText(tr("Uploading merged database…"));
         progress.setValue(75);
         auto uploaded = handler.upload(result.filePath, &params);
@@ -1638,15 +1673,14 @@ bool DatabaseWidget::syncWithRemote(const RemoteParams& params)
             }
             return fail(uploaded.errorMessage);
         }
-        RemoteSettings settings(m_db);
-        const auto* automatic = settings.automaticSyncParams();
-        if (automatic && automatic->name == params.name
-            && automatic->downloadCommand == params.downloadCommand
-            && automatic->downloadInput == params.downloadInput
-            && automatic->uploadCommand == params.uploadCommand
-            && automatic->uploadInput == params.uploadInput) {
+    }
+    RemoteSettings settings(m_db);
+    if (settings.isAutomaticProfile(params)) {
+        if (!refreshOnly) {
             settings.setPendingUpload(false);
         }
+        settings.rememberRemoteDigest(result.sha256);
+        m_lastRemoteCheck.start();
     }
     progress.setValue(100);
     showMessage(tr("Remote sync '%1' completed successfully.").arg(params.name), MessageWidget::Positive, false);
@@ -1657,6 +1691,7 @@ void DatabaseWidget::configureAutomaticSync()
 {
     RemoteSettings settings(m_db);
     if (isLocked() || !settings.automaticSyncParams()) {
+        invalidateRemoteCheck();
         m_remoteSyncTimer->stop();
         m_remoteUploadTimer->stop();
         return;
@@ -1682,14 +1717,26 @@ void DatabaseWidget::onRemoteSyncTimeout()
     }
     RemoteSettings settings(m_db);
     const auto* params = settings.automaticSyncParams();
-    if (!params || m_db->isModified() || settings.hasPendingUpload()) {
+    if (!params || m_db->isModified() || settings.hasPendingUpload() || m_remoteCheck) {
         return;
     }
-    auto downloadOnly = *params;
-    downloadOnly.uploadCommand.clear();
-    downloadOnly.uploadInput.clear();
-    syncWithRemote(downloadOnly);
-    configureAutomaticSync();
+    auto* watcher = new QFutureWatcher<RemoteHandler::RemoteResult>(this);
+    m_remoteCheck = watcher;
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, profile = *params] {
+        if (watcher != m_remoteCheck) {
+            return;
+        }
+        RemoteSettings current(m_db);
+        if (isLocked() || currentMode() != Mode::ViewMode || m_remoteSyncInProgress || m_reloading
+            || m_attemptingLock || m_db->isSaving() || m_db->isModified() || QApplication::activeModalWidget()
+            || current.hasPendingUpload() || !current.isAutomaticProfile(profile)) {
+            invalidateRemoteCheck();
+            return;
+        }
+        syncRemote(profile, true);
+        configureAutomaticSync();
+    });
+    watcher->setFuture(RemoteHandler::checkForChanges(*params, settings.lastRemoteDigest()));
 }
 
 void DatabaseWidget::onRemoteUploadTimeout()
@@ -1720,12 +1767,11 @@ bool DatabaseWidget::prepareForRemoteEdit()
     if (m_remoteSyncInProgress || currentMode() != Mode::ViewMode) {
         return false;
     }
-    auto beforeEdit = *params;
-    if (!settings.hasPendingUpload() && !m_db->isModified()) {
-        beforeEdit.uploadCommand.clear();
-        beforeEdit.uploadInput.clear();
+    const bool refreshOnly = !settings.hasPendingUpload() && !m_db->isModified();
+    if (refreshOnly && !m_remoteCheck && m_lastRemoteCheck.isValid() && !m_lastRemoteCheck.hasExpired(30000)) {
+        return true;
     }
-    if (!syncWithRemote(beforeEdit)) {
+    if (!syncRemote(*params, refreshOnly)) {
         showErrorMessage(tr("Automatic sync failed. Your local data is preserved. Retry sync, or disable automatic sync to edit offline."));
         return false;
     }
@@ -1977,6 +2023,7 @@ void DatabaseWidget::onDatabaseModified()
     if (m_remoteSyncInProgress) {
         return;
     }
+    invalidateRemoteCheck();
     RemoteSettings settings(m_db);
     if (settings.automaticSyncParams()) {
         settings.setPendingUpload(true);
@@ -2729,6 +2776,11 @@ bool DatabaseWidget::performSave(QString& errorMessage, const QString& fileName)
     RemoteSettings remoteSettings(m_db);
     const bool automatic = remoteSettings.automaticSyncParams();
     const bool hadChanges = m_db->isModified();
+    // Saving view state on lock re-encrypts the local file without changing the remote data.
+    QByteArray previousDigest;
+    if (automatic && !m_remoteSyncInProgress && !hadChanges && fileName.isEmpty() && !remoteSettings.hasPendingUpload()) {
+        previousDigest = remoteSettings.lastRemoteDigest();
+    }
     QString historyPath;
     if ((automatic || m_remoteSyncInProgress) && !createRemoteHistoryBackup(historyPath, errorMessage)) {
         return false;
@@ -2793,6 +2845,8 @@ bool DatabaseWidget::performSave(QString& errorMessage, const QString& fileName)
         if (automatic && !m_remoteSyncInProgress && (hadChanges || remoteSettings.hasPendingUpload())) {
             remoteSettings.setPendingUpload(true);
             m_remoteUploadTimer->start(250);
+        } else if (!previousDigest.isEmpty()) {
+            remoteSettings.rememberRemoteDigest(previousDigest);
         }
     }
     return ok;

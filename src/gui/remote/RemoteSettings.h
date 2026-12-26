@@ -53,6 +53,9 @@ public:
 
     // Automatic command execution requires approval on this device, never just shared database metadata.
     const RemoteParams* automaticSyncParams() const;
+    bool isAutomaticProfile(const RemoteParams& params) const;
+    QByteArray lastRemoteDigest() const;
+    void rememberRemoteDigest(const QByteArray& digest) const;
     int automaticSyncIntervalMinutes() const;
     void setAutomaticSync(const QString& name, int intervalMinutes = 5);
     bool hasPendingUpload() const;

@@ -20,6 +20,8 @@
 #define KEEPASSX_DATABASEWIDGET_H
 
 #include <QBuffer>
+#include <QElapsedTimer>
+#include <QFutureWatcher>
 #include <QStackedWidget>
 
 #include "core/CredentialTemplate.h"
@@ -28,6 +30,7 @@
 #include "core/Metadata.h"
 #include "gui/MessageWidget.h"
 #include "gui/entry/EntryModel.h"
+#include "gui/remote/RemoteHandler.h"
 
 class DatabaseOpenDialog;
 class DatabaseOpenWidget;
@@ -294,6 +297,8 @@ private:
     void performIconDownloads(const QList<Entry*>& entries, bool force = false, bool downloadInBackground = false);
     bool performSave(QString& errorMessage, const QString& fileName = {});
     bool prepareForRemoteEdit();
+    bool syncRemote(const RemoteParams& params, bool refreshOnly);
+    void invalidateRemoteCheck();
     bool createRemoteHistoryBackup(QString& backupPath, QString& errorMessage);
     void pruneRemoteHistory(const QString& backupPath);
 
@@ -327,6 +332,8 @@ private:
     int m_saveAttempts;
     bool m_attemptingLock = false;
     bool m_remoteSyncInProgress = false;
+    QFutureWatcher<RemoteHandler::RemoteResult>* m_remoteCheck = nullptr;
+    QElapsedTimer m_lastRemoteCheck;
     QPointer<QTimer> m_remoteSyncTimer;
     QPointer<QTimer> m_remoteUploadTimer;
 

@@ -34,6 +34,16 @@ void RemoteProcess::setTempFileLocation(const QString& tempFile)
     m_tempFileLocation = tempFile;
 }
 
+void RemoteProcess::setDigestCheck(bool check)
+{
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.remove("EASYCREDENTIALS_CHECK_SHA256");
+    if (check) {
+        env.insert("EASYCREDENTIALS_CHECK_SHA256", "1");
+    }
+    m_process->setProcessEnvironment(env);
+}
+
 void RemoteProcess::start(const QString& command)
 {
     const QString commandResolved = resolveTemplateVariables(command);

@@ -16,6 +16,7 @@
  */
 
 #include "RemoteSettings.h"
+#include "RemoteHandler.h"
 
 #include "core/Database.h"
 #include "core/Config.h"
@@ -116,6 +117,32 @@ const RemoteParams* RemoteSettings::automaticSyncParams() const
     return params;
 }
 
+bool RemoteSettings::isAutomaticProfile(const RemoteParams& params) const
+{
+    return automaticSyncParams() && params.name == m_automaticSyncName && commandHash(params) == m_approvedCommandHash;
+}
+
+QByteArray RemoteSettings::lastRemoteDigest() const
+{
+    const auto local = localSettings();
+    const auto localHash = local.value("localSha256").toByteArray();
+    if (!automaticSyncParams() || localHash.isEmpty() || localHash != RemoteHandler::fileDigest(m_db->filePath())) {
+        return {};
+    }
+    return local.value("remoteSha256").toByteArray();
+}
+
+void RemoteSettings::rememberRemoteDigest(const QByteArray& digest) const
+{
+    auto all = config()->get(Config::RemoteSyncLocalSettings).toMap();
+    auto local = localSettings();
+    local["localSha256"] = RemoteHandler::fileDigest(m_db->filePath());
+    local["remoteSha256"] = digest;
+    all[localSettingsKey()] = local;
+    config()->set(Config::RemoteSyncLocalSettings, all);
+    config()->sync();
+}
+
 int RemoteSettings::automaticSyncIntervalMinutes() const
 {
     return m_automaticSyncIntervalMinutes;
@@ -142,6 +169,10 @@ void RemoteSettings::setPendingUpload(bool pending) const
     auto all = config()->get(Config::RemoteSyncLocalSettings).toMap();
     auto local = localSettings();
     local["pendingUpload"] = pending;
+    if (pending) {
+        local.remove("remoteSha256");
+        local.remove("localSha256");
+    }
     all[localSettingsKey()] = local;
     config()->set(Config::RemoteSyncLocalSettings, all);
     config()->sync();
@@ -166,6 +197,8 @@ void RemoteSettings::saveSettings() const
                 && (local.value("name").toString() != m_automaticSyncName
                     || local.value("commandHash").toString() != m_approvedCommandHash)) {
                 local["pendingUpload"] = true;
+                local.remove("remoteSha256");
+                local.remove("localSha256");
             }
             local["name"] = m_automaticSyncName;
             local["commandHash"] = m_approvedCommandHash;

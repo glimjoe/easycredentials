@@ -27,6 +27,7 @@ public:
     virtual ~RemoteProcess();
 
     virtual void setTempFileLocation(const QString& tempFile);
+    void setDigestCheck(bool check);
 
     virtual void start(const QString& command);
     virtual qint64 write(const QString& input);

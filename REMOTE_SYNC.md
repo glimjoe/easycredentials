@@ -14,14 +14,42 @@ On the device that will run the commands, edit the appropriate profile, enable *
 
 Only one profile per database can run automatically on a device. Approval and the interval are stored locally, independently of the encrypted profiles shared with other computers. Receiving a profile from another device does not enable automatic command execution. Changes to the approved transfer commands, their input, or timeouts disable automatic execution until the profile is reviewed and enabled again locally.
 
-- Unlocking refreshes the database. Opening an entry or group editor (or creating/cloning one) first downloads and merges remote changes. If this fails, editing is paused; the database can still be viewed. Disable automatic sync to deliberately edit offline.
+- Unlocking starts a background check while you browse. Opening an entry or group editor (including create and clone) joins any active check or reuses a successful check for 30 seconds. After that it checks again. If the check and full download both fail, editing pauses. Disable automatic sync to deliberately edit offline.
 - A successful local save queues a full download/merge/upload after the save has finished. Internal synchronization saves do not trigger another upload. Upload failure leaves a persistent pending flag and retries the full merge workflow at the configured interval while unlocked and idle. Saving again, manually synchronizing, or unlocking later also retries. Unsaved edits pause the retry until they are saved.
-- Periodic refresh runs only while the database is unlocked, in the main view, and has no unsaved or pending upload changes. It downloads and merges without uploading. Editing, settings, locking, saving, and another synchronization defer the refresh. Locked databases resume after unlocking; no master password is stored for background synchronization.
+- Periodic refresh runs only while the database is unlocked, in the main view, and has no unsaved or pending upload changes. A changed database is downloaded in the background and merged without uploading. The application briefly disables input during the merge. Locking, switching databases, changing settings or making edits invalidates outstanding results.
 - Automatic saves and remote merges preserve encrypted history under the database's `backups` directory. The latest 100 history files for that database are retained; unrelated backups are not removed. A history backup failure stops the save/merge instead of overwriting the previous file. An unchanged periodic download does not rewrite the local database.
 
 Automatic synchronization still transfers whole KDBX files. It does not add a server-side lock or atomic multi-device transaction: two devices synchronizing simultaneously can still race. Local history does not replace an independent offline backup.
 
 The commands and input use the same `KPXC_REMOTE_SYNC_SETTINGS` metadata key and JSON fields as KeePassXC 2.8. Configurations stay inside the encrypted database. A shared database can contain separate Windows and macOS configurations with the appropriate local paths for each device.
+
+## Optional SHA-256 checks
+
+The first successful transfer records two SHA-256 values in device settings. One identifies the local file and the other identifies the encrypted bytes downloaded or uploaded. Saving a KDBX can change its bytes even when entries match. Restoring a different local file, changing the approved profile or having pending edits forces a full transfer. Manual synchronization and pending uploads always download and merge first.
+
+For subsequent checks the application runs the approved download command with `EASYCREDENTIALS_CHECK_SHA256=1` in the child process environment. A compatible helper downloads the server digest into `{TEMP_DATABASE}` instead of the KDBX. Return 64 hexadecimal characters with an optional newline. For example, select the SFTP source inside the download branch of your existing helper using one of these snippets.
+
+PowerShell on Windows
+
+```powershell
+$source = '/vault/database.kdbx'
+if ($env:EASYCREDENTIALS_CHECK_SHA256 -eq '1') {
+    $source = '/checksums/database.kdbx.sha256'
+}
+```
+
+Shell on macOS
+
+```sh
+source_path=/vault/database.kdbx
+if [ "${EASYCREDENTIALS_CHECK_SHA256:-}" = 1 ]; then
+    source_path=/checksums/database.kdbx.sha256
+fi
+```
+
+Use the selected path in the SFTP `get` command. Have the server publish the digest by atomic rename in a directory readable only by the intended clients and writable only by the server. Refresh it on database replacement and periodically reconcile it. A stale digest can delay detection until the server catches up. Use manual sync to force a refresh.
+
+A matching digest skips the database download and merge. A changed, missing or malformed digest triggers a full download. Older helpers can keep returning a KDBX. The application hashes that download and reuses it if a merge is needed. The digest is a cache hint. The database key and root identity are still checked before merging.
 
 ## Transfer commands
 

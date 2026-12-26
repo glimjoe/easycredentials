@@ -22,6 +22,7 @@
 #include "keys/PasswordKey.h"
 
 #include <QFile>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QProgressDialog>
 #include <QTemporaryDir>
@@ -74,6 +75,20 @@ namespace
     int runHelper(const QStringList& args)
     {
         const auto action = args.value(2);
+        if (action == "probe") {
+            const bool check = qEnvironmentVariableIsSet("EASYCREDENTIALS_CHECK_SHA256");
+            QFile counter(args.value(5));
+            if (!counter.open(QIODevice::Append)) {
+                return 11;
+            }
+            counter.write(check ? "check\n" : "download\n");
+            counter.close();
+            if (check) {
+                QThread::msleep(200);
+                return QFile::copy(args.value(3) + ".sha256", args.value(4)) ? 0 : 7;
+            }
+            return QFile::copy(args.value(3), args.value(4)) ? 0 : 7;
+        }
         if (action == "copy") {
             if (!args.value(5).isEmpty()) {
                 QFile counter(args.value(5));
@@ -290,8 +305,8 @@ private slots:
         QVERIFY(remote->save());
         const auto beforeRemote = contents(m_remote);
         QVERIFY(QMetaObject::invokeMethod(&widget, "onRemoteSyncTimeout", Qt::DirectConnection));
+        QTRY_COMPARE_WITH_TIMEOUT(merged.count(), 1, 5000);
         QVERIFY(m_db->rootGroup()->findEntryByUuid(remoteId));
-        QCOMPARE(merged.count(), 1);
         QVERIFY(!RemoteSettings(m_db).hasPendingUpload());
         QCOMPARE(contents(m_remote), beforeRemote);
         const auto history = QDir(m_directory->filePath("backups")).entryList({"*.kdbx"}, QDir::Files);
@@ -303,6 +318,120 @@ private slots:
         QTest::qWait(600);
         QCOMPARE(contents(m_local), afterRefresh);
         QCOMPARE(contents(m_remote), beforeRemote);
+    }
+
+    void testBackgroundDigestAndEditReuse()
+    {
+        auto params = transfer(m_remote);
+        const auto log = m_directory->filePath("transfers");
+        params.downloadCommand = command({"probe", m_remote, "{TEMP_DATABASE}", log});
+        enableAutomatic(params);
+        {
+            DatabaseWidget widget(m_db);
+            QVERIFY(widget.syncWithRemote(params));
+        }
+        writeDigest(QCryptographicHash::hash(contents(m_remote), QCryptographicHash::Sha256).toHex());
+        DatabaseWidget widget(m_db);
+        QTRY_COMPARE(contents(log), QByteArray("download\ncheck\n"));
+        QVERIFY(widget.isEnabled());
+        widget.createEntry();
+        QCOMPARE(widget.currentMode(), DatabaseWidget::Mode::EditEntryMode);
+        widget.switchToMainView(false);
+        widget.createEntry();
+        QCOMPARE(widget.currentMode(), DatabaseWidget::Mode::EditEntryMode);
+        QCOMPARE(contents(log), QByteArray("download\ncheck\n"));
+    }
+
+    void testLocalReplacementInvalidatesDigest()
+    {
+        const auto params = transfer(m_remote);
+        enableAutomatic(params);
+        const auto oldCopy = m_directory->filePath("backup.kdbx");
+        QVERIFY(QFile::copy(m_local, oldCopy));
+        {
+            DatabaseWidget widget(m_db);
+            addEntry(m_db, "Newer data");
+            QVERIFY(widget.syncWithRemote(params));
+            const auto digest = RemoteHandler::fileDigest(m_remote);
+            QCOMPARE(RemoteSettings(m_db).lastRemoteDigest(), digest);
+            QVERIFY(widget.save());
+            QCOMPARE(RemoteSettings(m_db).lastRemoteDigest(), digest);
+        }
+        m_db.reset();
+        QVERIFY(QFile::remove(m_local));
+        QVERIFY(QFile::copy(oldCopy, m_local));
+        auto restored = QSharedPointer<Database>::create();
+        QVERIFY(restored->open(m_local, key()));
+        QVERIFY(RemoteSettings(restored).automaticSyncParams());
+        QVERIFY(RemoteSettings(restored).lastRemoteDigest().isEmpty());
+    }
+
+    void testLegacyHelperReusesDownloadedDatabase()
+    {
+        auto params = transfer(m_remote);
+        const auto log = m_directory->filePath("transfers");
+        params.downloadCommand = command({"copy", m_remote, "{TEMP_DATABASE}", log});
+        const auto digest = RemoteHandler::fileDigest(m_remote);
+        auto same = RemoteHandler::checkForChanges(params, digest).result();
+        QVERIFY(same.success && same.unchanged);
+        auto changed = RemoteHandler::checkForChanges(params, QByteArray(64, 'a')).result();
+        QVERIFY(changed.success && !changed.unchanged);
+        QCOMPARE(contents(changed.filePath), contents(m_remote));
+        QCOMPARE(contents(log), QByteArray("upload\nupload\n"));
+    }
+
+    void testLockDiscardsBackgroundResult()
+    {
+        auto params = transfer(m_remote);
+        const auto log = m_directory->filePath("transfers");
+        params.downloadCommand = command({"probe", m_remote, "{TEMP_DATABASE}", log});
+        enableAutomatic(params);
+        RemoteSettings(m_db).rememberRemoteDigest(RemoteHandler::fileDigest(m_remote));
+        auto remote = QSharedPointer<Database>::create();
+        QVERIFY(remote->open(m_remote, key()));
+        addEntry(remote, "Remote update");
+        QVERIFY(remote->save());
+        writeDigest(RemoteHandler::fileDigest(m_remote));
+        DatabaseWidget widget(m_db);
+        QSignalSpy merged(&widget, &DatabaseWidget::databaseMerged);
+        QTRY_COMPARE(contents(log), QByteArray("check\n"));
+        QVERIFY(widget.lock());
+        const auto locked = contents(m_local);
+        QTest::qWait(500);
+        QVERIFY(widget.isLocked());
+        QCOMPARE(merged.count(), 0);
+        QCOMPARE(contents(m_local), locked);
+    }
+
+    void testChangedOrInvalidDigest_data()
+    {
+        QTest::addColumn<QByteArray>("digest");
+        QTest::newRow("changed") << QByteArray(64, 'a');
+        QTest::newRow("malformed") << QByteArray("invalid");
+        QTest::newRow("missing") << QByteArray();
+    }
+
+    void testChangedOrInvalidDigest()
+    {
+        QFETCH(QByteArray, digest);
+        auto params = transfer(m_remote);
+        const auto log = m_directory->filePath("transfers");
+        params.downloadCommand = command({"probe", m_remote, "{TEMP_DATABASE}", log});
+        enableAutomatic(params);
+        DatabaseWidget widget(m_db);
+        QVERIFY(widget.syncWithRemote(params));
+        auto remote = QSharedPointer<Database>::create();
+        QVERIFY(remote->open(m_remote, key()));
+        const auto id = addEntry(remote, "Changed elsewhere")->uuid();
+        QVERIFY(remote->save());
+        if (!digest.isEmpty()) {
+            writeDigest(digest);
+        }
+        const auto before = contents(m_remote);
+        QVERIFY(QMetaObject::invokeMethod(&widget, "onRemoteSyncTimeout", Qt::DirectConnection));
+        QTRY_VERIFY_WITH_TIMEOUT(m_db->rootGroup()->findEntryByUuid(id), 5000);
+        QCOMPARE(contents(log), QByteArray("download\ncheck\ndownload\n"));
+        QCOMPARE(contents(m_remote), before);
     }
 
     void testUploadFailureRemainsPendingAcrossLock()
@@ -539,6 +668,13 @@ private slots:
     }
 
 private:
+    void writeDigest(const QByteArray& digest)
+    {
+        QFile sidecar(m_remote + ".sha256");
+        QVERIFY(sidecar.open(QIODevice::WriteOnly));
+        QCOMPARE(sidecar.write(digest + "\n"), qint64(digest.size() + 1));
+    }
+
     void enableAutomatic(const RemoteParams& params)
     {
         RemoteSettings settings(m_db);
